@@ -1,0 +1,87 @@
+# Patch for ValveSoftware/GameNetworkingSockets (tested on commit 27706bd740db333167f4c6b7f7bf7723479f8aaa)
+# 1. Allows standalone GameNetworkingSockets to parse and adopt the SteamID/AppID from a real
+#    Valve-signed SteamDatagram certificate obtained via Steam CM (EMsg 5621/5622) even when
+#    Valve's root CA public key is not bundled in the standalone library.
+# 2. Allows binding ICE UDP sockets to a configurable port range (STEAM_ICE_PORT_MIN..MAX,
+#    default game_port+1..game_port+2) before falling back to an ephemeral port, so Server Code
+#    P2P ICE connections traverse VPS firewalls where Unturned's standard ports are open.
+# 3. Guards ReceiveMessagesOnPollGroup via weak symbol steam_api_is_conn_ready_for_recv() so
+#    early incoming P2P packets are not popped before ManualDispatch finishes delivering the
+#    Connected status callback to Unturned.
+diff --git a/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp b/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
+index 9437078..e3b2694 100644
+--- a/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
++++ b/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
+@@ -724,6 +724,7 @@ bool CSteamNetworkingSockets::InternalSetCertificate( const void *pCertificate,
+ 	if ( !pAuthScope )
+ 	{
+ 		SpewWarning( "SetCertificate: We are not currently able to verify our own cert!  %s.  Continuing anyway!", errMsg );
++		msgCert.ParseFromString( msgCertSigned.cert() );
+ 	}
+ 
+ 	// Extract the identity from the cert
+@@ -802,6 +803,7 @@ bool CSteamNetworkingSockets::InternalSetCertificate( const void *pCertificate,
+ 
+ 	// Make sure the cert authorizes us for the App we think we are running
+ 	AppId_t nAppID = m_pSteamNetworkingUtils->GetAppID();
++	if ( nAppID == 0 && msgCert.app_ids_size() > 0 ) { nAppID = msgCert.app_ids( 0 ); m_pSteamNetworkingUtils->SetAppID( nAppID ); }
+ 	if ( !CheckCertAppID( msgCert, pAuthScope, nAppID, tempErrMsg ) )
+ 	{
+ 		V_sprintf_safe( errMsg, "Cert does not authorize us for App %u", nAppID );
+@@ -1484,6 +1486,8 @@ bool CSteamNetworkingSockets::SetConnectionPollGroup( HSteamNetConnection hConn,
+ 	return true;
+ }
+ 
++extern "C" bool steam_api_is_conn_ready_for_recv( uint32 hConn ) __attribute__((weak));
++
+ int CSteamNetworkingSockets::ReceiveMessagesOnPollGroup( HSteamNetPollGroup hPollGroup, SteamNetworkingMessage_t **ppOutMessages, int nMaxMessages )
+ {
+ 	//SteamNetworkingGlobalLock scopeLock( "ReceiveMessagesOnPollGroup" ); // NO, not necessary!
+@@ -1492,6 +1496,14 @@ int CSteamNetworkingSockets::ReceiveMessagesOnPollGroup( HSteamNetPollGroup hPol
+ 	if ( !pPollGroup )
+ 		return -1;
+ 	g_lockAllRecvMessageQueues.lock();
++	if ( pPollGroup->m_queueRecvMessages.m_pFirst && steam_api_is_conn_ready_for_recv )
++	{
++		if ( !steam_api_is_conn_ready_for_recv( pPollGroup->m_queueRecvMessages.m_pFirst->m_conn ) )
++		{
++			g_lockAllRecvMessageQueues.unlock();
++			return 0;
++		}
++	}
+ 	int nMessagesReceived = pPollGroup->m_queueRecvMessages.RemoveMessages( ppOutMessages, nMaxMessages );
+ 	g_lockAllRecvMessageQueues.unlock();
+ 	return nMessagesReceived;
+diff --git a/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_ice_client.cpp b/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_ice_client.cpp
+index 1d29b31..7d3875e 100644
+--- a/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_ice_client.cpp
++++ b/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_ice_client.cpp
+@@ -1556,7 +1556,27 @@ void CSteamNetworkingICESession::GatherInterfaces()
+         std::unique_ptr<ICESessionInterface> pIntf( new ICESessionInterface( *this, uNextPriority, addr.m_nPrefixLen ) );
+         SteamDatagramErrMsg errMsg;
+         SteamNetworkingIPAddr bindAddr = addr.m_addr;
+-        pIntf->m_pSocket = OpenRawUDPSocket( CRecvPacketCallback( CSteamNetworkingICESession::StaticPacketReceived, pIntf.get() ), errMsg, &bindAddr, nullptr );
++        pIntf->m_pSocket = nullptr;
++        {
++            const char* env_min = std::getenv("STEAM_ICE_PORT_MIN");
++            const char* env_max = std::getenv("STEAM_ICE_PORT_MAX");
++            int pmin = env_min ? std::atoi(env_min) : 0;
++            int pmax = env_max ? std::atoi(env_max) : pmin;
++            if (pmin > 0 && pmax >= pmin && pmax <= 65535) {
++                for (int p = pmin; p <= pmax; ++p) {
++                    SteamNetworkingIPAddr tryAddr = addr.m_addr;
++                    tryAddr.m_port = static_cast<uint16>(p);
++                    SteamDatagramErrMsg tryErr;
++                    pIntf->m_pSocket = OpenRawUDPSocket( CRecvPacketCallback( CSteamNetworkingICESession::StaticPacketReceived, pIntf.get() ), tryErr, &tryAddr, nullptr );
++                    if (pIntf->m_pSocket) {
++                        bindAddr = tryAddr;
++                        break;
++                    }
++                }
++            }
++        }
++        if ( !pIntf->m_pSocket )
++            pIntf->m_pSocket = OpenRawUDPSocket( CRecvPacketCallback( CSteamNetworkingICESession::StaticPacketReceived, pIntf.get() ), errMsg, &bindAddr, nullptr );
+         if ( pIntf->m_pSocket == nullptr )
+         {
+             SpewWarning( "ICE: Could not bind to %s, skipping interface.  %s\n", SteamNetworkingIPAddrRender( addr.m_addr ).c_str(), errMsg );

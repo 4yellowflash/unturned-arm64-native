@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(unturned_arm64_native VERSION 0.3.0 LANGUAGES CXX)
+project(unturned_arm64_native VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,7 +31,7 @@ if(NOT EXISTS "${GNS_LIB}")
     message(FATAL_ERROR
         "GameNetworkingSockets static library not found at: ${GNS_LIB}\n"
         "Clone and build ValveSoftware/GameNetworkingSockets into third_party/GameNetworkingSockets "
-        "(with patches/gamenetworkingsockets-cert-no-ca.patch applied) — see README.md.")
+        "(with patches/gamenetworkingsockets-arm64-server.patch applied and -DENABLE_ICE=ON -DUSE_STEAMWEBRTC=OFF) — see README.md.")
 endif()
 
 add_library(steam_api SHARED

@@ -7,6 +7,7 @@
 #include <steam/isteamnetworkingmessages.h>
 #include <steam/isteamnetworkingutils.h>
 #include <steam/steamnetworkingsockets.h>
+#include <steam/steamnetworkingcustomsignaling.h>
 #include <steam/steamnetworkingtypes.h>
 
 #include <arpa/inet.h>
@@ -250,6 +251,10 @@ struct GameServerState {
     // Steam CM client (GameServer session ONLY)
     std::unique_ptr<steamcore::SteamCMClient> cm;
     std::atomic<bool> logged_on{false};
+    std::atomic<bool> vac_secure{false};
+    std::mutex gns_ready_mu;
+    std::set<uint32_t> gns_ready_conns;
+    uint32_t current_cb_connected_conn = 0;
     std::atomic<bool> want_logged_on{false};
     std::atomic<bool> shutting_down{false};
     std::atomic<bool> reconnecting{false};
@@ -339,7 +344,54 @@ uint32_t detect_appid() {
 
 void on_gns_debug_output(ESteamNetworkingSocketsDebugOutputType eType, const char* pszMsg) {
     if (!pszMsg) return;
+    if (!steamcore::steam_debug_enabled() && eType > k_ESteamNetworkingSocketsDebugOutputType_Error) return;
     std::fprintf(stderr, "[libsteam_api-arm64][GNS:%d] %s\n", static_cast<int>(eType), pszMsg);
+}
+
+class SteamCMP2PSignaling final : public ISteamNetworkingConnectionSignaling {
+public:
+    bool SendSignal(HSteamNetConnection /*hConn*/, const SteamNetConnectionInfo_t& info,
+                    const void* pMsg, int cbMsg) override {
+        if (!pMsg || cbMsg <= 0 || !g_gs.cm || !g_gs.logged_on.load()) return false;
+        uint64_t dest = info.m_identityRemote.GetSteamID64();
+        if (dest == 0) return false;
+        return g_gs.cm->send_p2p_connection_info(dest, g_gs.appid, pMsg, static_cast<size_t>(cbMsg));
+    }
+    void Release() override {}
+};
+
+static SteamCMP2PSignaling g_p2p_signaling;
+
+class SteamCMP2PRecvContext final : public ISteamNetworkingSignalingRecvContext {
+public:
+    ISteamNetworkingConnectionSignaling* OnConnectRequest(
+        HSteamNetConnection /*hConn*/,
+        const SteamNetworkingIdentity& identityPeer,
+        int nLocalVirtualPort) override {
+        if (steamcore::steam_debug_enabled()) {
+            std::fprintf(stderr, "[libsteam_api-arm64][P2P] Incoming Server Code connect request from steamid=%llu vport=%d\n",
+                         static_cast<unsigned long long>(identityPeer.GetSteamID64()), nLocalVirtualPort);
+        }
+        return &g_p2p_signaling;
+    }
+    void SendRejectionSignal(const SteamNetworkingIdentity& identityPeer,
+                             const void* pMsg, int cbMsg) override {
+        if (!pMsg || cbMsg <= 0 || !g_gs.cm || !g_gs.logged_on.load()) return;
+        uint64_t dest = identityPeer.GetSteamID64();
+        if (dest != 0) {
+            g_gs.cm->send_p2p_connection_info(dest, g_gs.appid, pMsg, static_cast<size_t>(cbMsg));
+        }
+    }
+};
+
+static SteamCMP2PRecvContext g_p2p_recv_ctx;
+
+ISteamNetworkingConnectionSignaling* on_gns_create_connection_signaling(
+    ISteamNetworkingSockets* /*pLocalInterface*/,
+    const SteamNetworkingIdentity& /*identityPeer*/,
+    int /*nLocalVirtualPort*/,
+    int /*nRemoteVirtualPort*/) {
+    return &g_p2p_signaling;
 }
 
 void install_valve_networking_cert(uint32_t appid) {
@@ -389,7 +441,7 @@ void install_valve_networking_cert(uint32_t appid) {
         std::fprintf(stderr, "[libsteam_api-arm64] SetCertificate failed: %s\n", errMsg);
         return;
     }
-    std::fprintf(
+    if (steamcore::steam_debug_enabled()) std::fprintf(
         stderr,
         "[libsteam_api-arm64] Valve-signed SteamDatagram certificate installed OK (%zu bytes)!\n",
         signed_cert.size());
@@ -440,7 +492,7 @@ void schedule_gs_reconnect() {
                             : g_gs.cm->login_gameserver_token(appid, tok, &err));
             if (ok) {
                 g_gs.logged_on.store(true);
-                std::fprintf(
+                if (steamcore::steam_debug_enabled()) std::fprintf(
                     stderr,
                     "[libsteam_api-arm64][CM] Reconnected Steam CM GameServer OK (attempt=%d, SteamID=%llu)\n",
                     attempt,
@@ -448,8 +500,9 @@ void schedule_gs_reconnect() {
                 install_valve_networking_cert(appid);
                 {
                     std::lock_guard<std::mutex> lk(g_gs.mu);
+                    uint32_t gs_flags = 13u | (g_gs.server_mode == 3 ? 2u : 0u);
                     g_gs.cm->send_gs_server_type(
-                        appid, 13u, g_gs.game_port, g_gs.query_port,
+                        appid, gs_flags, g_gs.game_port, g_gs.query_port,
                         g_gs.mod_dir.empty() ? "unturned" : g_gs.mod_dir,
                         g_gs.version_string.empty() ? "1.0.0.0" : g_gs.version_string);
                 }
@@ -467,7 +520,7 @@ void schedule_gs_reconnect() {
 
 void on_gns_connection_status_changed(SteamNetConnectionStatusChangedCallback_t* pInfo) {
     if (!pInfo) return;
-    std::fprintf(
+    if (steamcore::steam_debug_enabled()) std::fprintf(
         stderr,
         "[libsteam_api-arm64][GNS] ConnStatus h=%u old=%d new=%d end=%d msg='%s'\n",
         pInfo->m_hConn,
@@ -503,7 +556,7 @@ void a2s_responder_loop(int fd) {
             std::lock_guard<std::mutex> lk(g_gs.mu);
             char ipbuf[INET_ADDRSTRLEN]{};
             ::inet_ntop(AF_INET, &peer.sin_addr, ipbuf, sizeof(ipbuf));
-            std::fprintf(stderr, "[libsteam_api-arm64][A2S] A2S_INFO from %s:%u -> replying map='%s' game_port=%u\n",
+            if (steamcore::steam_debug_enabled()) std::fprintf(stderr, "[libsteam_api-arm64][A2S] A2S_INFO from %s:%u -> replying map='%s' game_port=%u\n",
                          ipbuf, ntohs(peer.sin_port), g_gs.map_name.c_str(), g_gs.game_port);
             tx.push_back(0x49); // 'I'
             tx.push_back(17);   // protocol
@@ -520,7 +573,7 @@ void a2s_responder_loop(int fd) {
             tx.push_back('d'); // dedicated
             tx.push_back('l'); // linux
             tx.push_back(g_gs.password_protected ? 1 : 0);
-            tx.push_back(0);   // VAC insecure (no VAC module on ARM64)
+            tx.push_back(g_gs.vac_secure.load() ? 1 : 0); // VAC status confirmed by Valve Steam CM
             a2s_append_str(tx, g_gs.version_string.empty() ? "1.0.0.0" : g_gs.version_string);
             // EDF: port (0x80) | steamid (0x10) | keywords (0x20) | gameid (0x01)
             uint8_t edf = 0x80 | 0x10 | 0x01;
@@ -626,6 +679,21 @@ STEAM_EXPORT bool SteamInternal_GameServer_Init(
     g_gs.bind_ip = unIP;
     g_gs.game_port = usGamePort ? usGamePort : usPort;
     g_gs.query_port = usQueryPort;
+    if (!std::getenv("STEAM_ICE_PORT_MIN") && g_gs.game_port > 0 && g_gs.game_port < 65533) {
+        int pmin = static_cast<int>(g_gs.game_port) + 1;
+        int pmax = static_cast<int>(g_gs.game_port) + 2;
+        if (const char* rng = std::getenv("STEAM_ICE_PORT_RANGE")) {
+            int a = 0, b = 0;
+            if (std::sscanf(rng, "%d-%d", &a, &b) == 2 && a > 0 && b >= a && b <= 65535) {
+                pmin = a; pmax = b;
+            }
+        }
+        char buf1[16], buf2[16];
+        std::snprintf(buf1, sizeof(buf1), "%d", pmin);
+        std::snprintf(buf2, sizeof(buf2), "%d", pmax);
+        setenv("STEAM_ICE_PORT_MIN", buf1, 0);
+        setenv("STEAM_ICE_PORT_MAX", buf2, 0);
+    }
     g_gs.server_mode = eServerMode;
     g_gs.version_string = pchVersionString ? pchVersionString : "";
 
@@ -634,8 +702,51 @@ STEAM_EXPORT bool SteamInternal_GameServer_Init(
         if (GameNetworkingSockets_Init(nullptr, errMsg)) {
             g_gs.gns_initialized = true;
             if (auto* utils = SteamNetworkingUtils()) {
-                utils->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Msg, on_gns_debug_output);
+                utils->SetDebugOutputFunction(
+                    steamcore::steam_debug_enabled()
+                        ? k_ESteamNetworkingSocketsDebugOutputType_Verbose
+                        : k_ESteamNetworkingSocketsDebugOutputType_Error,
+                    on_gns_debug_output);
+                if (steamcore::steam_debug_enabled()) {
+                    utils->SetGlobalConfigValueInt32(
+                        k_ESteamNetworkingConfig_LogLevel_P2PRendezvous,
+                        k_ESteamNetworkingSocketsDebugOutputType_Verbose);
+                }
                 utils->SetGlobalConfigValueInt32(k_ESteamNetworkingConfig_IP_AllowWithoutAuth, 2);
+                int32_t ice_flags = k_nSteamNetworkingConfig_P2P_Transport_ICE_Enable_Private
+                                  | k_nSteamNetworkingConfig_P2P_Transport_ICE_Enable_Public;
+                const char* turn_srv = std::getenv("STEAM_TURN_SERVER");
+                if (!turn_srv || !*turn_srv) turn_srv = std::getenv("STEAM_TURN_SERVERS");
+                if (turn_srv && *turn_srv) {
+                    ice_flags |= k_nSteamNetworkingConfig_P2P_Transport_ICE_Enable_Relay;
+                    utils->SetGlobalConfigValueString(k_ESteamNetworkingConfig_P2P_TURN_ServerList, turn_srv);
+                    const char* turn_user = std::getenv("STEAM_TURN_USER");
+                    if (!turn_user || !*turn_user) turn_user = std::getenv("STEAM_TURN_USERS");
+                    if (turn_user && *turn_user) {
+                        utils->SetGlobalConfigValueString(k_ESteamNetworkingConfig_P2P_TURN_UserList, turn_user);
+                    }
+                    const char* turn_pass = std::getenv("STEAM_TURN_PASS");
+                    if (!turn_pass || !*turn_pass) turn_pass = std::getenv("STEAM_TURN_PASSES");
+                    if (turn_pass && *turn_pass) {
+                        utils->SetGlobalConfigValueString(k_ESteamNetworkingConfig_P2P_TURN_PassList, turn_pass);
+                    }
+                    if (steamcore::steam_debug_enabled()) {
+                        std::fprintf(stderr, "[libsteam_api-arm64][P2P] Custom TURN relay enabled: %s\n", turn_srv);
+                    }
+                }
+                utils->SetGlobalConfigValueInt32(
+                    k_ESteamNetworkingConfig_P2P_Transport_ICE_Enable,
+                    ice_flags);
+                const char* stun_srv = std::getenv("STEAM_STUN_SERVERS");
+                if (!stun_srv || !*stun_srv) {
+                    stun_srv = "stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun.cloudflare.com:3478";
+                }
+                utils->SetGlobalConfigValueString(
+                    k_ESteamNetworkingConfig_P2P_STUN_ServerList,
+                    stun_srv);
+                utils->SetGlobalConfigValuePtr(
+                    k_ESteamNetworkingConfig_Callback_CreateConnectionSignaling,
+                    reinterpret_cast<void*>(&on_gns_create_connection_signaling));
                 utils->SetGlobalCallback_SteamNetConnectionStatusChanged(on_gns_connection_status_changed);
             }
         } else {
@@ -655,14 +766,36 @@ STEAM_EXPORT bool SteamInternal_GameServer_Init(
         g_gs.push_callback(ValidateAuthTicketResponse_t::k_iCallback, &cb, sizeof(cb));
     });
     g_gs.cm->set_disconnect_callback([](const std::string& reason) {
-        std::fprintf(stderr, "[libsteam_api-arm64][CM] Unexpected disconnect (%s) — scheduling auto-reconnect\n",
-                     reason.c_str());
+        if (reason == "LoggedInElsewhere") {
+            g_gs.want_logged_on.store(false);
+            g_gs.logged_on.store(false);
+            g_gs.vac_secure.store(false);
+            std::fprintf(stderr, "[libsteam_api-arm64][CM] Disconnected: GSLT is logged in elsewhere — auto-reconnect paused.\n");
+            return;
+        }
+        if (steamcore::steam_debug_enabled()) {
+            std::fprintf(stderr, "[libsteam_api-arm64][CM] Unexpected disconnect (%s) — scheduling auto-reconnect\n",
+                         reason.c_str());
+        }
         schedule_gs_reconnect();
+    });
+    g_gs.cm->set_p2p_signal_callback([](uint64_t /*src_steamid*/, uint32_t /*appid*/, const std::vector<uint8_t>& rendezvous) {
+        auto* sns = SteamNetworkingSockets();
+        if (!sns || rendezvous.empty()) return;
+        sns->ReceivedP2PCustomSignal(rendezvous.data(), static_cast<int>(rendezvous.size()), &g_p2p_recv_ctx);
+    });
+    g_gs.cm->set_gs_status_callback([](bool is_secure, bool /*is_valveds*/) {
+        g_gs.vac_secure.store(is_secure);
+        if (steamcore::steam_debug_enabled()) std::fprintf(stderr, "[libsteam_api-arm64][VAC] Steam CM policy response: VAC %s\n",
+                     is_secure ? "SECURE (activated)" : "INSECURE");
+        GSPolicyResponse_t pol{};
+        pol.m_bSecure = is_secure ? 1 : 0;
+        g_gs.push_callback(GSPolicyResponse_t::k_iCallback, &pol, sizeof(pol));
     });
 
     start_a2s_responder(g_gs.query_port);
     g_gs.initialized = true;
-    std::fprintf(
+    if (steamcore::steam_debug_enabled()) std::fprintf(
         stderr,
         "[libsteam_api-arm64] Native ARM64 GameServer_Init OK (AppID=%u, usPort=%u, GamePort=%u, QueryPort=%u, Mode=%d, Ver='%s')\n",
         g_gs.appid,
@@ -711,7 +844,7 @@ STEAM_EXPORT void SteamGameServer_RunCallbacks() {
 }
 
 STEAM_EXPORT void SteamGameServer_ReleaseCurrentThreadMemory() {}
-STEAM_EXPORT bool SteamGameServer_BSecure() { return false; }
+STEAM_EXPORT bool SteamGameServer_BSecure() { return g_gs.vac_secure.load(); }
 STEAM_EXPORT uint64_t SteamGameServer_GetSteamID() { return g_gs.cm ? g_gs.cm->steamid() : 0; }
 STEAM_EXPORT int32_t SteamGameServer_GetHSteamPipe() { return g_gs.initialized ? 1 : 0; }
 STEAM_EXPORT int32_t SteamGameServer_GetHSteamUser() { return g_gs.initialized ? 1 : 0; }
@@ -762,6 +895,19 @@ STEAM_EXPORT bool SteamAPI_ManualDispatch_GetNextCallback(int32_t, CallbackMsg_t
     g_gs.cb_queue.pop_front();
     g_gs.has_current_cb = true;
 
+    g_gs.current_cb_connected_conn = 0;
+    if (g_gs.current_cb.callback_id == SteamNetConnectionStatusChangedCallback_t::k_iCallback &&
+        g_gs.current_cb.data.size() >= sizeof(SteamNetConnectionStatusChangedCallback_t)) {
+        const auto* st = reinterpret_cast<const SteamNetConnectionStatusChangedCallback_t*>(g_gs.current_cb.data.data());
+        if (st->m_info.m_eState == k_ESteamNetworkingConnectionState_Connected) {
+            g_gs.current_cb_connected_conn = st->m_hConn;
+        } else if (st->m_info.m_eState == k_ESteamNetworkingConnectionState_None ||
+                   st->m_info.m_eState == k_ESteamNetworkingConnectionState_ClosedByPeer ||
+                   st->m_info.m_eState == k_ESteamNetworkingConnectionState_ProblemDetectedLocally) {
+            std::lock_guard<std::mutex> rlk(g_gs.gns_ready_mu);
+            g_gs.gns_ready_conns.erase(st->m_hConn);
+        }
+    }
     pCallbackMsg->m_hSteamUser = g_gs.current_cb.user;
     pCallbackMsg->m_iCallback = g_gs.current_cb.callback_id;
     pCallbackMsg->m_pubParam = g_gs.current_cb.data.empty() ? nullptr : g_gs.current_cb.data.data();
@@ -769,10 +915,27 @@ STEAM_EXPORT bool SteamAPI_ManualDispatch_GetNextCallback(int32_t, CallbackMsg_t
     return true;
 }
 
+STEAM_EXPORT bool steam_api_is_conn_ready_for_recv(uint32_t hConn) {
+    std::lock_guard<std::mutex> lk(g_gs.gns_ready_mu);
+    return g_gs.gns_ready_conns.count(hConn) > 0;
+}
+
 STEAM_EXPORT void SteamAPI_ManualDispatch_FreeLastCallback(int32_t) {
-    std::lock_guard<std::mutex> lk(g_gs.cb_mu);
-    g_gs.current_cb.data.clear();
-    g_gs.has_current_cb = false;
+    uint32_t ready_h = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_gs.cb_mu);
+        ready_h = g_gs.current_cb_connected_conn;
+        g_gs.current_cb_connected_conn = 0;
+        g_gs.current_cb.data.clear();
+        g_gs.has_current_cb = false;
+    }
+    if (ready_h != 0) {
+        std::lock_guard<std::mutex> rlk(g_gs.gns_ready_mu);
+        g_gs.gns_ready_conns.insert(ready_h);
+        if (steamcore::steam_debug_enabled()) {
+            std::fprintf(stderr, "[libsteam_api-arm64][GNS] Conn h=%u Connected callback delivered -> recv unlocked\n", ready_h);
+        }
+    }
 }
 
 STEAM_EXPORT bool SteamAPI_ManualDispatch_GetAPICallResult(
@@ -879,7 +1042,7 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOnAnonymous(void*) {
         if (ok) {
             g_gs.want_logged_on.store(true);
             g_gs.logged_on.store(true);
-            std::fprintf(
+            if (steamcore::steam_debug_enabled()) std::fprintf(
                 stderr,
                 "[libsteam_api-arm64] Native Steam CM GameServer logon OK (SteamID=%llu, CellID=%u)\n",
                 static_cast<unsigned long long>(g_gs.cm->steamid()),
@@ -887,17 +1050,15 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOnAnonymous(void*) {
             install_valve_networking_cert(appid);
             {
                 std::lock_guard<std::mutex> lk(g_gs.mu);
-                // EServerFlags: Active(1) | Dedicated(4) | Linux(8) = 13
+                // EServerFlags: Active(1) | Secure(2 if Mode==3) | Dedicated(4) | Linux(8)
+                uint32_t gs_flags = 13u | (g_gs.server_mode == 3 ? 2u : 0u);
                 g_gs.cm->send_gs_server_type(
-                    appid, 13u, g_gs.game_port, g_gs.query_port,
+                    appid, gs_flags, g_gs.game_port, g_gs.query_port,
                     g_gs.mod_dir.empty() ? "unturned" : g_gs.mod_dir,
                     g_gs.version_string.empty() ? "1.0.0.0" : g_gs.version_string);
             }
             SteamServersConnected_t conn{};
             g_gs.push_callback(SteamServersConnected_t::k_iCallback, &conn, 1);
-            GSPolicyResponse_t pol{};
-            pol.m_bSecure = 0;
-            g_gs.push_callback(GSPolicyResponse_t::k_iCallback, &pol, sizeof(pol));
         } else {
             g_gs.want_logged_on.store(false);
             if (g_gs.cm) g_gs.cm->disconnect();
@@ -929,7 +1090,7 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOn(void*, const char* token) {
         if (ok) {
             g_gs.want_logged_on.store(true);
             g_gs.logged_on.store(true);
-            std::fprintf(
+            if (steamcore::steam_debug_enabled()) std::fprintf(
                 stderr,
                 "[libsteam_api-arm64] Native Steam CM GameServer GSLT logon OK (SteamID=%llu, CellID=%u)\n",
                 static_cast<unsigned long long>(g_gs.cm->steamid()),
@@ -937,17 +1098,15 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOn(void*, const char* token) {
             install_valve_networking_cert(appid);
             {
                 std::lock_guard<std::mutex> lk(g_gs.mu);
-                // EServerFlags: Active(1) | Dedicated(4) | Linux(8) = 13
+                // EServerFlags: Active(1) | Secure(2 if Mode==3) | Dedicated(4) | Linux(8)
+                uint32_t gs_flags = 13u | (g_gs.server_mode == 3 ? 2u : 0u);
                 g_gs.cm->send_gs_server_type(
-                    appid, 13u, g_gs.game_port, g_gs.query_port,
+                    appid, gs_flags, g_gs.game_port, g_gs.query_port,
                     g_gs.mod_dir.empty() ? "unturned" : g_gs.mod_dir,
                     g_gs.version_string.empty() ? "1.0.0.0" : g_gs.version_string);
             }
             SteamServersConnected_t conn{};
             g_gs.push_callback(SteamServersConnected_t::k_iCallback, &conn, 1);
-            GSPolicyResponse_t pol{};
-            pol.m_bSecure = 0;
-            g_gs.push_callback(GSPolicyResponse_t::k_iCallback, &pol, sizeof(pol));
         } else {
             g_gs.want_logged_on.store(false);
             if (g_gs.cm) g_gs.cm->disconnect();
@@ -963,6 +1122,7 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOn(void*, const char* token) {
 STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOff(void*) {
     g_gs.want_logged_on.store(false);
     g_gs.logged_on.store(false);
+    g_gs.vac_secure.store(false);
     if (g_gs.cm) g_gs.cm->disconnect();
     SteamServersDisconnected_t d{};
     d.m_eResult = 1;
@@ -972,7 +1132,7 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_LogOff(void*) {
 STEAM_EXPORT bool SteamAPI_ISteamGameServer_BLoggedOn(void*) {
     return g_gs.logged_on.load() && g_gs.cm && g_gs.cm->is_connected() && g_gs.cm->is_logged_in();
 }
-STEAM_EXPORT bool SteamAPI_ISteamGameServer_BSecure(void*) { return false; }
+STEAM_EXPORT bool SteamAPI_ISteamGameServer_BSecure(void*) { return g_gs.vac_secure.load(); }
 STEAM_EXPORT uint64_t SteamAPI_ISteamGameServer_GetSteamID(void*) { return g_gs.cm ? g_gs.cm->steamid() : 0; }
 STEAM_EXPORT bool SteamAPI_ISteamGameServer_WasRestartRequested(void*) { return false; }
 
@@ -1000,7 +1160,7 @@ STEAM_EXPORT int32_t SteamAPI_ISteamGameServer_BeginAuthSession(
         }
     }
     uint32_t crc = steamcore::crc32_bytes(bytes, crc_len);
-    std::fprintf(
+    if (steamcore::steam_debug_enabled()) std::fprintf(
         stderr,
         "[libsteam_api-arm64][Auth] BeginAuthSession steamid=%llu cbTicket=%d authHdrLen=%zu crc=0x%08x\n",
         static_cast<unsigned long long>(steamID),
@@ -1165,7 +1325,7 @@ STEAM_EXPORT uint64_t SteamAPI_ISteamUGC_SendQueryUGCRequest(void*, uint64_t h) 
             std::fprintf(stderr, "[libsteam_api-arm64][UGC] Query for %zu item(s) failed: %s\n",
                          ids.size(), err.c_str());
         } else {
-            std::fprintf(stderr, "[libsteam_api-arm64][UGC] Query for %zu item(s) returned %zu result(s)\n",
+            if (steamcore::steam_debug_enabled()) std::fprintf(stderr, "[libsteam_api-arm64][UGC] Query for %zu item(s) returned %zu result(s)\n",
                          ids.size(), results.size());
         }
         {
@@ -1443,7 +1603,7 @@ STEAM_EXPORT bool SteamAPI_ISteamUGC_DownloadItem(void*, uint64_t pubid, bool) {
             std::fprintf(stderr, "[libsteam_api-arm64][UGC] Workshop download %llu failed: %s\n",
                          static_cast<unsigned long long>(pubid), err.c_str());
         } else {
-            std::fprintf(stderr, "[libsteam_api-arm64][UGC] Workshop download %llu completed OK\n",
+            if (steamcore::steam_debug_enabled()) std::fprintf(stderr, "[libsteam_api-arm64][UGC] Workshop download %llu completed OK\n",
                          static_cast<unsigned long long>(pubid));
         }
         DownloadItemResult_t res{};

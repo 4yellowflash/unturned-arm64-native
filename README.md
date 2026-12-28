@@ -1,33 +1,60 @@
-# Unturned Dedicated Server — 100% Native ARM64 (Zero `box64`)
+# Unturned Dedicated Server — Native ARM64 (`aarch64`)
 
-Run a headless **Unturned Dedicated Server** (`AppID 1110390`, Unity `2022.3.62f3`) **100% natively on ARM64 (`aarch64`) Linux** with **zero x86_64 emulation**, full Steam GameServer GSLT authentication, Valve-signed Steam Datagram certificates, automatic Steam Workshop maps/mod dependencies, and native RocketMod support.
+Run a headless **Unturned Dedicated Server** (`AppID 1110390`, Unity `2022.3.62f3`) **natively on ARM64 (`aarch64`) Linux** with **zero x86_64 emulation** for the game engine, Mono JIT, PhysX, Steamworks, VAC, Workshop, Skins, Server Codes, and RocketMod — plus an **optional, opt-in BattlEye `box64` sidecar bridge** (`UA_BATTLEYE_BRIDGE=1`) if you want BattlEye anti-cheat enabled on a public server.
 
 > **Downloading Unturned game files on ARM64 without `box64`:**
 > Use our companion project **[steamcmd-arm64](https://github.com/4yellowflash/steamcmd-arm64)** to download and update Unturned Dedicated Server (`AppID 1110390`) natively on ARM64 instead of running x86 SteamCMD under `box86`/`box64` — or supply an existing `~/unturned_ds` directory downloaded however you prefer.
 
 ## Measured Performance (Oracle Cloud Ampere Neoverse-N1, 4 vCPU / 24 GB RAM)
 
-| Metric | Tuned `Box64` (`STRONGMEM=1 BIGBLOCK=0`) | 100% Native ARM64 (`ua_host`) |
-| --- | --- | --- |
-| x86_64 code in `/proc/PID/maps` | Full (`UnityPlayer.so`, Mono, `steamclient.so`) | **0%** |
-| Vanilla asset load (6,114 assets) | `23.2 – 23.8s` | **`11.8s` (~2× faster)** |
-| Cold boot to `Loading level: 100%` (PEI) | `~31s` | **`19.1s`** |
-| Idle / Peak RAM (RSS, PEI) | `~1,346 MiB` | **`1,015 MiB` idle / `1,061 MiB` peak** |
-| Idle CPU (50 Hz tick) | Higher (double JIT + `STRONGMEM=1`) | **`9.2%` of 1 core** (`2.3%` of 4-core VM) |
+| Metric | Full `Box64` (`STRONGMEM=1 BIGBLOCK=0`) | Native ARM64 (`UA_BATTLEYE_BRIDGE=0`) | Native ARM64 + Optional BattlEye Sidecar (`UA_BATTLEYE_BRIDGE=1`) |
+| --- | --- | --- | --- |
+| x86_64 emulation | Full (`UnityPlayer.so`, Mono, PhysX, Steamworks, BE) | **0%** | **Only `BEServer_x64.so`** (isolated sidecar: `~0.1%` of 1 core, `~26–29 MB` RAM, 1 thread) |
+| Vanilla asset load (6,114 assets) | `23.2 – 23.8s` | **`11.8s` (~2× faster)** | **`11.8s`** |
+| Cold boot to `Loading level: 100%` (PEI) | `~31s` | **`19.1s`** | **`21.1s`** |
+| Idle / Peak RAM (RSS, PEI) | `~1,346 MiB` | **`1,015 MiB` idle / `1,061 MiB` peak** | **`~1,041 MiB` idle** (`ua_host` + `26 MiB` BE sidecar) |
+| Idle CPU (50 Hz tick) | Higher (double JIT + `STRONGMEM=1`) | **`9.2% – 9.6%` of 1 core** (`~2.4%` of 4-core VM) | **`9.9%` `ua_host` + `0.1%` BE sidecar** |
 
-## How It Works
+## Architecture & Transparency
 
-Instead of running an x86_64 emulator (`box64`) or an Android container (`Waydroid`), this runs as a single ordinary glibc ARM64 Linux process:
+The entire game server runs as an ordinary native glibc ARM64 Linux process (no Android container / no Waydroid):
 
-1. **Unity Engine (`libunity.so`):** Uses Unity's own official `2022.3.62f3` `arm64-v8a` `libunity.so` hosted by a patched [`portmaster-unity`](https://github.com/wild1walker/portmaster-unity) (`ua_host`) shim with two 4-byte patches applied by [scripts/prepare_unturned_native.py](scripts/prepare_unturned_native.py) (headless `CustomRenderTextureManager::Update` guard + cross-platform `.masterbundle` loader) and Mesa `EGL_PLATFORM=surfaceless`.
-2. **Game Logic & RocketMod (Mono):** Unmodified Unturned C# DLLs (`Assembly-CSharp.dll`, `SDG.*.dll`, and RocketMod plugins) are JIT-compiled straight to ARM64 machine code by native glibc ARM64 [`Unity-Technologies/mono`](https://github.com/Unity-Technologies/mono) (`unity-2022.3-mbe`).
-3. **Steamworks (`libsteam_api.so`):** Clean-room native ARM64 `libsteam_api.so` ([src/steamapi/steam_api.cpp](src/steamapi/steam_api.cpp)) built on [`libsteamcore`](https://github.com/4yellowflash/steamcmd-arm64) + [`ValveSoftware/GameNetworkingSockets`](https://github.com/ValveSoftware/GameNetworkingSockets):
-   - Persistent GSLT GameServer logon (`EMsg 5559`) + auto-reconnect on Steam CM drops
+1. **Unity Engine (`libunity.so`) — 100% Native ARM64:** Uses Unity's official `2022.3.62f3` `arm64-v8a` `libunity.so` hosted by a patched [`portmaster-unity`](https://github.com/wild1walker/portmaster-unity) (`ua_host`) shim with two 4-byte patches applied by [scripts/prepare_unturned_native.py](scripts/prepare_unturned_native.py) (headless `CustomRenderTextureManager::Update` guard + cross-platform `.masterbundle` loader) and Mesa `EGL_PLATFORM=surfaceless`.
+2. **Game Logic & RocketMod (Mono) — 100% Native ARM64:** Unmodified Unturned C# DLLs (`Assembly-CSharp.dll`, `SDG.*.dll`, and RocketMod plugins) are JIT-compiled straight to ARM64 machine code by native glibc ARM64 [`Unity-Technologies/mono`](https://github.com/Unity-Technologies/mono) (`unity-2022.3-mbe`).
+3. **Steamworks (`libsteam_api.so`) — 100% Native ARM64:** Clean-room native ARM64 `libsteam_api.so` ([src/steamapi/steam_api.cpp](src/steamapi/steam_api.cpp)) built on [`libsteamcore`](https://github.com/4yellowflash/steamcmd-arm64) + [`ValveSoftware/GameNetworkingSockets`](https://github.com/ValveSoftware/GameNetworkingSockets):
+   - Persistent GSLT GameServer logon (`EMsg 5559`) + auto-reconnect on Steam CM drops (with clean `EMsg 757` `LoggedInElsewhere` detection so duplicate GSLTs don't loop)
+   - **Real Steam VAC (`VAC_Secure True`):** Negotiates Valve's `CMsgGSServerType(908)` + `CMsgGSStatusReply(774)` (`is_secure=1`), fires `GSPolicyResponse_t`, and advertises real VAC-secured status in `BSecure()` and `A2S_INFO`
    - Real Valve-signed Ed25519 Steam Datagram Certificates (`EMsg 5621/5622`)
    - Real Steam client auth ticket validation (`ClientAuthList` / `ClientTicketAuthComplete`)
-   - Full `ISteamInventory` deserialization (`DeserializeResult` / `CheckResultSteamID` / `GetResultItems` / `GetResultItemProperty` with HMAC-SHA1 verification & Valve Binary KeyValues parsing so Steam skins/cosmetics and dynamic properties work!)
-   - A2S_INFO / A2S_PLAYER / A2S_RULES UDP query responder
-   - Isolated anonymous-CM Steam Workshop downloader with child dependency resolution, atomic `.steam_ugc_meta` caching, accurate `time_updated` client/server timestamp matching, and update monitoring
+   - **Server Codes (`EMsg 5434` P2P ICE + Optional Custom TURN Relay):** Supports joining by Steam Server Code via Steam CM rendezvous signaling + native ICE (and optional custom TURN relay for zero-port-forwarding hosting — see below)
+   - Full `ISteamInventory` deserialization (`DeserializeResult` / `CheckResultSteamID` / `GetResultItems` / `GetResultItemProperty` with HMAC-SHA1 verification & Valve Binary KeyValues parsing so Steam skins/cosmetics work)
+   - A2S_INFO / A2S_PLAYER / A2S_RULES UDP query responder (visible in the public Unturned server browser when `Login_Token` + UDP ports are configured)
+   - Isolated anonymous-CM Steam Workshop downloader with child dependency resolution, atomic `.steam_ugc_meta` caching, accurate `time_updated` matching, and update monitoring
+   - Quiet console by default (enable verbose diagnostics anytime with `STEAM_API_DEBUG=1`) and automatic terminal echo (`stty`) restore on server shutdown
+4. **BattlEye Anti-Cheat (Optional `box64` Sidecar — Disabled by Default):**
+   - **Full disclosure:** BattlEye's `BattlEye/BEServer_x64.so` (~331 KB) is closed-source and x86_64-only, so it cannot run natively on ARM64.
+   - By default (`UA_BATTLEYE_BRIDGE=0`), BattlEye is disabled (`BattlEye_Secure False`) and **zero `box64`** is used.
+   - If you want BattlEye enabled (`BattlEye_Secure True`), [battleye-bridge/](battleye-bridge/) provides a tiny `libdl.so.2` shim + isolated x86_64 sidecar (`beserver_sidecar_x64`) that runs **only** unmodified `BEServer_x64.so` under `box64` over a Unix socket RPC bridge (`~0.1%` of 1 core CPU, `~26–29 MB` RAM, 0 orphans on exit) while keeping Unity, Mono, PhysX, and Steamworks 100% native ARM64.
+
+---
+
+## Server Codes & Custom TURN Relay (Zero-Port-Forwarding Option)
+
+Unturned Server Codes (`Connect Directly` by 64-bit Server Code) work via Steam CM rendezvous (`EMsg 5434`) + `GameNetworkingSockets` ICE:
+
+- **Default mode (STUN + Direct ICE):**
+  - Open-source `GameNetworkingSockets` does not include Valve's proprietary Steam Datagram Relay (SDR) servers, so connections are negotiated directly via STUN + ICE.
+  - Because most VPS firewalls block random ephemeral UDP ports, `libsteam_api.so` automatically binds ICE sockets inside `game_port+1 .. game_port+2` (default `27016–27017` when `Port 27015`), matching Unturned's standard open UDP ports (`27015–27017`). You can override the range with `STEAM_ICE_PORT_RANGE=27016-27020`.
+  - When those ports are open on a VPS/router, players connect by Server Code directly over UDP ICE with minimal latency (no relay hop).
+- **Zero-port-forwarding mode (Custom TURN Relay):**
+  - If you host behind strict NAT, CGNAT, or a firewall where you **cannot** port-forward UDP ports, you can supply **your own TURN relay** (such as self-hosted [`coturn`](https://github.com/coturn/coturn) or Cloudflare Calls TURN) via environment variables:
+    ```bash
+    STEAM_TURN_SERVER="turn:your-turn.example.com:3478" \
+    STEAM_TURN_USER="your_username" \
+    STEAM_TURN_PASS="your_password" \
+      ./ServerHelper_NativeARM64.sh +InternetServer/MyServer
+    ```
+  - When `STEAM_TURN_SERVER` is set, `libsteam_api.so` automatically enables `P2P_Transport_ICE_Enable_Relay` and configures `P2P_TURN_ServerList` / `P2P_TURN_UserList` / `P2P_TURN_PassList` in `GameNetworkingSockets` (comma-separated lists are supported if you specify multiple relays; optional `STEAM_STUN_SERVERS` overrides the default Google/Cloudflare STUN list). Both the server and players then connect outbound through the TURN relay without needing inbound port forwarding.
 
 ---
 
@@ -72,15 +99,17 @@ cd ~/unturned-arm64-native
 mkdir -p third_party
 git clone https://github.com/ValveSoftware/GameNetworkingSockets.git third_party/GameNetworkingSockets
 cd third_party/GameNetworkingSockets
-git apply ../../patches/gamenetworkingsockets-cert-no-ca.patch
+git apply ../../patches/gamenetworkingsockets-arm64-server.patch
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIB=OFF \
   -DBUILD_STATIC_LIB=ON \
   -DBUILD_EXAMPLES=OFF \
   -DBUILD_TESTS=OFF \
+  -DENABLE_ICE=ON \
+  -DUSE_STEAMWEBRTC=OFF \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-cmake --build build -j$(nproc)
+cmake --build build --target GameNetworkingSockets_s -j$(nproc)
 cd ../..
 
 # Builds libsteam_api.so (automatically fetches libsteamcore from steamcmd-arm64,
@@ -113,7 +142,18 @@ Download the official Unity `2022.3.62f3` Android Build Support package from Uni
 - `Variations/il2cpp/Managed/UnityEngine*.dll`
 - `Data/unity default resources`
 
-### 7. Prepare & Launch
+### 7. (Optional) Build the BattlEye `box64` Sidecar Bridge
+
+Skip this step if you want 100% pure ARM64 with zero `box64` (`BattlEye_Secure False`). To enable optional BattlEye (`BattlEye_Secure True`), see [battleye-bridge/README.md](battleye-bridge/README.md):
+
+```bash
+sudo apt-get install -y gcc-x86-64-linux-gnu
+cd ~/unturned-arm64-native/battleye-bridge
+make all
+make install PREFIX="$HOME/unturned_native"
+```
+
+### 8. Prepare & Launch
 
 ```bash
 STEAM_API_SO="$HOME/unturned-arm64-native/build/libsteam_api.so" \
@@ -126,13 +166,22 @@ chmod +x ~/unturned_ds/ServerHelper_NativeARM64.sh ~/unturned_ds/update_unturned
 ```
 
 In `~/unturned_ds/Servers/<ServerName>/Config.txt`:
-- Set **`BattlEye_Secure false`** (required because `BEServer_x64.so` is x86_64-only).
 - Set **`Login_Token <your_304930_GSLT>`** from `steamcommunity.com/dev/managegameservers` for public internet play.
+- **`VAC_Secure True`** is supported natively on ARM64!
+- Set **`BattlEye_Secure False`** for 100% zero-`box64` mode, or **`BattlEye_Secure True`** together with `UA_BATTLEYE_BRIDGE=1` if you installed the optional BattlEye sidecar bridge.
 
 Start the server:
 ```bash
 cd ~/unturned_ds
+
+# Pure 100% native ARM64 (zero box64, BattlEye_Secure False):
 ./ServerHelper_NativeARM64.sh +InternetServer/MyServer
+
+# Native ARM64 + optional BattlEye via lightweight box64 sidecar (BattlEye_Secure True):
+UA_BATTLEYE_BRIDGE=1 ./ServerHelper_NativeARM64.sh +InternetServer/MyServer
+
+# With verbose Steamworks / P2P / BattlEye debug output:
+STEAM_API_DEBUG=1 ./ServerHelper_NativeARM64.sh +InternetServer/MyServer
 ```
 
 ---
@@ -145,11 +194,11 @@ cd ~/unturned_ds
 
 ## Known Limitations
 
-- **BattlEye:** `BEServer_x64.so` is x86_64-only, so native ARM64 runs with `BattlEye_Secure false`. (An optional hybrid `box64` fallback launcher `scripts/ServerHelper_ARM64.sh` + `box64-wrapper/` is included if you ever need x86_64 emulation with native `libsteam_api.so`.)
-- **Direct UDP Networking:** Uses direct IP UDP via standalone `GameNetworkingSockets` (no Valve SDR relay), so UDP ports `Port` and `Port+1` (default `27015–27016`) must be open.
+- **BattlEye requires `box64` sidecar:** Because `BEServer_x64.so` is closed-source x86_64-only, enabling `BattlEye_Secure True` requires `UA_BATTLEYE_BRIDGE=1` + `box64` for that tiny sidecar process (~0.1% CPU, ~26–29 MB RAM). Leaving `UA_BATTLEYE_BRIDGE=0` keeps the server 100% emulation-free.
+- **No Valve SDR Relays for Server Codes:** Open-source `GameNetworkingSockets` does not include Valve's proprietary Steam Datagram Relay network. Server Codes work out of the box via direct ICE/STUN when Unturned's UDP ports (`Port` through `Port+2`, default `27015–27017`) are open, or with **zero port forwarding** if you configure your own TURN relay via `STEAM_TURN_SERVER` / `STEAM_TURN_USER` / `STEAM_TURN_PASS`.
 - **Unity version upgrades:** If Unturned upgrades past Unity `2022.3.62f3`, `libunity.so` / `UnityEngine*.dll` and the two 4-byte offsets in `scripts/prepare_unturned_native.py` must be refreshed for the new Unity build.
 
 ## Credits & License
 
 - Built on **[steamcmd-arm64](https://github.com/4yellowflash/steamcmd-arm64)** (`libsteamcore`), [ValveSoftware/GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets), [wild1walker/portmaster-unity](https://github.com/wild1walker/portmaster-unity), and [Unity-Technologies/mono](https://github.com/Unity-Technologies/mono).
-- MIT License — see [LICENSE](LICENSE). Contains no proprietary Valve, Unity, or Unturned binaries or assets.
+- MIT License — see [LICENSE](LICENSE). Contains no proprietary Valve, Unity, BattlEye, or Unturned binaries or assets.
