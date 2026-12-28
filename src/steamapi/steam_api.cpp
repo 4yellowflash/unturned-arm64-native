@@ -11,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,9 @@
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <set>
 #include <string>
 #include <sys/socket.h>
@@ -102,6 +106,14 @@ struct SteamInventoryResultReady_t {
     int32_t m_result;
 };
 
+struct SteamItemDetails_t {
+    uint64_t m_itemId;
+    int32_t m_iDefinition;
+    uint16_t m_unQuantity;
+    uint16_t m_unFlags;
+};
+static_assert(sizeof(SteamItemDetails_t) == 16, "SteamItemDetails_t must be 16 bytes");
+
 struct SteamUGCDetails_t {
     uint64_t m_nPublishedFileId;
     int32_t m_eResult;
@@ -175,6 +187,20 @@ struct ActiveAuthTicket {
     std::vector<uint8_t> ticket;
 };
 
+struct InventoryItemProps {
+    std::map<std::string, std::string> values; // lowercase key -> value
+    std::vector<std::string> key_order;        // original key names for empty-property listing
+};
+
+struct InventoryResultData {
+    int32_t eresult = 2; // k_EResultFail
+    uint64_t steamid = 0;
+    uint32_t appid = 0;
+    uint32_t timestamp = 0;
+    std::vector<SteamItemDetails_t> items;
+    std::vector<InventoryItemProps> item_props;
+};
+
 struct GameServerState {
     std::mutex mu;
     bool initialized = false;
@@ -217,9 +243,9 @@ struct GameServerState {
     // Auth tickets
     std::map<uint64_t, ActiveAuthTicket> active_tickets;
 
-    // Inventory deserialize handles (0 items — safe no-cosmetics mode)
+    // Inventory deserialized results (verified against Valve SerializeResult HMAC-SHA1 format)
     std::atomic<int32_t> next_inv_handle{1};
-    std::map<int32_t, bool> inv_handles;
+    std::map<int32_t, InventoryResultData> inv_results;
 
     // Steam CM client (GameServer session ONLY)
     std::unique_ptr<steamcore::SteamCMClient> cm;
@@ -1446,41 +1472,422 @@ STEAM_EXPORT bool SteamAPI_ISteamUtils_GetAPICallResult(
     return SteamAPI_ManualDispatch_GetAPICallResult(1, h, buf, cb, expected, pbFailed);
 }
 
+namespace {
+
+std::string to_lower_ascii(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+    return out;
+}
+
+bool read_le16_checked(const uint8_t* p, size_t len, size_t& pos, uint16_t& out) {
+    if (pos + 2 > len) return false;
+    out = static_cast<uint16_t>(p[pos]) | (static_cast<uint16_t>(p[pos + 1]) << 8);
+    pos += 2;
+    return true;
+}
+
+bool read_le32_checked(const uint8_t* p, size_t len, size_t& pos, uint32_t& out) {
+    if (pos + 4 > len) return false;
+    out = static_cast<uint32_t>(p[pos]) |
+          (static_cast<uint32_t>(p[pos + 1]) << 8) |
+          (static_cast<uint32_t>(p[pos + 2]) << 16) |
+          (static_cast<uint32_t>(p[pos + 3]) << 24);
+    pos += 4;
+    return true;
+}
+
+bool read_le64_checked(const uint8_t* p, size_t len, size_t& pos, uint64_t& out) {
+    if (pos + 8 > len) return false;
+    out = 0;
+    for (int i = 0; i < 8; ++i) out |= static_cast<uint64_t>(p[pos + i]) << (i * 8);
+    pos += 8;
+    return true;
+}
+
+bool read_cstr_checked(const uint8_t* p, size_t len, size_t& pos, std::string& out) {
+    size_t start = pos;
+    while (pos < len && p[pos] != 0) ++pos;
+    if (pos >= len) return false;
+    out.assign(reinterpret_cast<const char*>(p + start), pos - start);
+    ++pos; // consume NUL
+    return true;
+}
+
+// Parses Valve Binary KeyValues (KeyValues::ReadAsBinary from steamclient.so)
+bool parse_binary_kv_list(
+    const uint8_t* p,
+    size_t len,
+    size_t& pos,
+    InventoryItemProps& out_props,
+    int depth) {
+    if (depth > 32) return false;
+    while (true) {
+        if (pos >= len) return false;
+        uint8_t type = p[pos++];
+        if (type == 8) { // TYPE_NUMTYPES (end of sibling list)
+            return true;
+        }
+        if (type > 10) return false;
+
+        std::string key;
+        if (!read_cstr_checked(p, len, pos, key)) return false;
+        std::string key_lc = to_lower_ascii(key);
+
+        auto store = [&](const std::string& val) {
+            if (!key_lc.empty()) {
+                if (out_props.values.find(key_lc) == out_props.values.end()) {
+                    out_props.key_order.push_back(key);
+                }
+                out_props.values[key_lc] = val;
+            }
+        };
+
+        switch (type) {
+            case 0: { // TYPE_NONE (nested subkey)
+                if (!parse_binary_kv_list(p, len, pos, out_props, depth + 1)) return false;
+                break;
+            }
+            case 1: { // TYPE_STRING
+                std::string val;
+                if (!read_cstr_checked(p, len, pos, val)) return false;
+                store(val);
+                break;
+            }
+            case 2: { // TYPE_INT
+                uint32_t v = 0;
+                if (!read_le32_checked(p, len, pos, v)) return false;
+                store(std::to_string(static_cast<int32_t>(v)));
+                break;
+            }
+            case 3: { // TYPE_FLOAT
+                uint32_t bits = 0;
+                if (!read_le32_checked(p, len, pos, bits)) return false;
+                float fv = 0.0f;
+                std::memcpy(&fv, &bits, 4);
+                char fbuf[64]{};
+                std::snprintf(fbuf, sizeof(fbuf), "%g", fv);
+                store(fbuf);
+                break;
+            }
+            case 4: { // TYPE_PTR
+                uint32_t v = 0;
+                if (!read_le32_checked(p, len, pos, v)) return false;
+                store(std::to_string(v));
+                break;
+            }
+            case 5: { // TYPE_WSTRING (int32 char count + UTF-16LE code units)
+                uint32_t nchars_u = 0;
+                if (!read_le32_checked(p, len, pos, nchars_u)) return false;
+                int32_t nchars = static_cast<int32_t>(nchars_u);
+                if (nchars < 0 || pos + static_cast<size_t>(nchars) * 2u > len) return false;
+                std::string utf8;
+                for (int32_t i = 0; i < nchars; ++i) {
+                    uint16_t ch = static_cast<uint16_t>(p[pos]) | (static_cast<uint16_t>(p[pos + 1]) << 8);
+                    pos += 2;
+                    if (ch < 0x80) {
+                        utf8.push_back(static_cast<char>(ch));
+                    } else if (ch < 0x800) {
+                        utf8.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+                        utf8.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+                    } else {
+                        utf8.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+                        utf8.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+                        utf8.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+                    }
+                }
+                store(utf8);
+                break;
+            }
+            case 6: { // TYPE_COLOR (4 bytes RGBA)
+                if (pos + 4 > len) return false;
+                char cbuf[64]{};
+                std::snprintf(cbuf, sizeof(cbuf), "%u %u %u %u", p[pos], p[pos + 1], p[pos + 2], p[pos + 3]);
+                pos += 4;
+                store(cbuf);
+                break;
+            }
+            case 7: { // TYPE_UINT64
+                uint64_t v = 0;
+                if (!read_le64_checked(p, len, pos, v)) return false;
+                store(std::to_string(v));
+                break;
+            }
+            case 9: { // TYPE_BINARY_BLOB (int32 len + raw bytes)
+                uint32_t blen_u = 0;
+                if (!read_le32_checked(p, len, pos, blen_u)) return false;
+                int32_t blen = static_cast<int32_t>(blen_u);
+                if (blen < 0 || pos + static_cast<size_t>(blen) > len) return false;
+                pos += static_cast<size_t>(blen);
+                break;
+            }
+            case 10: { // TYPE_INT64
+                uint64_t v = 0;
+                if (!read_le64_checked(p, len, pos, v)) return false;
+                store(std::to_string(static_cast<int64_t>(v)));
+                break;
+            }
+            default:
+                return false;
+        }
+    }
+}
+
+// Parses & verifies Valve's CClientInventory::SerializeResult binary blob (format verified from steamclient.so)
+InventoryResultData parse_serialized_inventory(const uint8_t* buf, size_t len, uint32_t expected_appid) {
+    InventoryResultData out;
+    out.eresult = 2; // k_EResultFail
+    if (!buf || len < 44) { // 20 header + 4 kv_len + 20 HMAC
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: buffer too small (%zu bytes)\n", len);
+        return out;
+    }
+
+    if (buf[0] != 0x30) {
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: unsupported version 0x%02x\n", buf[0]);
+        return out;
+    }
+
+    size_t pos = 1;
+    uint8_t universe = buf[pos++];
+    uint32_t account_id = 0;
+    uint32_t appid = 0;
+    uint32_t timestamp = 0;
+    uint32_t nonce = 0;
+    uint16_t item_count = 0;
+    if (!read_le32_checked(buf, len, pos, account_id) ||
+        !read_le32_checked(buf, len, pos, appid) ||
+        !read_le32_checked(buf, len, pos, timestamp) ||
+        !read_le32_checked(buf, len, pos, nonce) ||
+        !read_le16_checked(buf, len, pos, item_count)) {
+        return out;
+    }
+    (void)nonce;
+
+    if (expected_appid != 0 && appid != expected_appid) {
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: appid mismatch (%u != %u)\n",
+                     appid, expected_appid);
+        return out;
+    }
+
+    size_t items_bytes = static_cast<size_t>(item_count) * sizeof(SteamItemDetails_t);
+    if (pos + items_bytes + 4 + 20 > len) {
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: truncated items (%u items, %zu bytes)\n",
+                     item_count, len);
+        return out;
+    }
+    size_t items_offset = pos;
+    pos += items_bytes;
+
+    uint32_t kv_len = 0;
+    if (!read_le32_checked(buf, len, pos, kv_len)) return out;
+    size_t kv_offset = pos;
+    if (kv_offset + kv_len + 20 != len) {
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: invalid length (kv=%u total=%zu)\n",
+                     kv_len, len);
+        return out;
+    }
+
+    size_t signed_len = kv_offset + kv_len;
+    uint8_t expected_mac[20]{};
+    unsigned int mac_len = 0;
+    if (!HMAC(EVP_sha1(), "Steam", 5, buf, signed_len, expected_mac, &mac_len) ||
+        mac_len != 20 ||
+        CRYPTO_memcmp(expected_mac, buf + signed_len, 20) != 0) {
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: HMAC-SHA1 signature mismatch\n");
+        return out;
+    }
+
+    // Reconstruct 64-bit Individual SteamID (Universe << 56 | Type=1 << 52 | Instance=1 << 32 | AccountID)
+    out.steamid = (static_cast<uint64_t>(universe) << 56) |
+                  (1ULL << 52) |
+                  (1ULL << 32) |
+                  static_cast<uint64_t>(account_id);
+    out.appid = appid;
+    out.timestamp = timestamp;
+
+    out.items.resize(item_count);
+    if (items_bytes > 0) {
+        std::memcpy(out.items.data(), buf + items_offset, items_bytes);
+    }
+
+    out.item_props.resize(item_count);
+    size_t kv_pos = 0;
+    for (uint16_t i = 0; i < item_count; ++i) {
+        if (!parse_binary_kv_list(buf + kv_offset, kv_len, kv_pos, out.item_props[i], 0)) {
+            std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult failed: corrupt Binary KeyValues at item %u/%u\n",
+                         i, item_count);
+            out.items.clear();
+            out.item_props.clear();
+            return out;
+        }
+    }
+
+    // Expiration check matching steamclient.so (3600s = 0xe10)
+    uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    if (now > timestamp && (now - timestamp) > 3600u) {
+        std::fprintf(stderr, "[libsteam_api-arm64][Inventory] DeserializeResult expired (age=%us)\n", now - timestamp);
+        out.eresult = 27; // k_EResultExpired
+        return out;
+    }
+
+    out.eresult = 1; // k_EResultOK
+    return out;
+}
+
+} // namespace
+
 STEAM_EXPORT bool SteamAPI_ISteamInventory_DeserializeResult(
     void*,
     int32_t* pOut,
-    const void*,
-    uint32_t,
+    const void* pBuffer,
+    uint32_t unBufferSize,
     bool) {
     int32_t h = g_gs.next_inv_handle.fetch_add(1);
+    InventoryResultData parsed = parse_serialized_inventory(
+        static_cast<const uint8_t*>(pBuffer),
+        unBufferSize,
+        g_gs.appid);
+
+    std::fprintf(
+        stderr,
+        "[libsteam_api-arm64][Inventory] DeserializeResult h=%d eresult=%d steamid=%llu items=%zu buf=%u\n",
+        h,
+        parsed.eresult,
+        static_cast<unsigned long long>(parsed.steamid),
+        parsed.items.size(),
+        unBufferSize);
+
     {
         std::lock_guard<std::mutex> lk(g_gs.mu);
-        g_gs.inv_handles[h] = true;
+        g_gs.inv_results[h] = std::move(parsed);
     }
     if (pOut) *pOut = h;
+
+    int32_t eres = 2;
+    {
+        std::lock_guard<std::mutex> lk(g_gs.mu);
+        eres = g_gs.inv_results[h].eresult;
+    }
     SteamInventoryResultReady_t cb{};
     cb.m_handle = h;
-    cb.m_result = 1; // k_EResultOK
+    cb.m_result = eres;
     g_gs.push_callback(SteamInventoryResultReady_t::k_iCallback, &cb, sizeof(cb));
     return true;
 }
-STEAM_EXPORT bool SteamAPI_ISteamInventory_CheckResultSteamID(void*, int32_t handle, uint64_t) {
+
+STEAM_EXPORT int32_t SteamAPI_ISteamInventory_GetResultStatus(void*, int32_t handle) {
     std::lock_guard<std::mutex> lk(g_gs.mu);
-    return g_gs.inv_handles.count(handle) > 0;
+    auto it = g_gs.inv_results.find(handle);
+    if (it == g_gs.inv_results.end()) return 8; // k_EResultInvalidParam
+    return it->second.eresult;
 }
-STEAM_EXPORT bool SteamAPI_ISteamInventory_GetResultItems(void*, int32_t handle, void*, uint32_t* pCount) {
+
+STEAM_EXPORT uint32_t SteamAPI_ISteamInventory_GetResultTimestamp(void*, int32_t handle) {
     std::lock_guard<std::mutex> lk(g_gs.mu);
-    if (g_gs.inv_handles.count(handle) == 0) return false;
-    if (pCount) *pCount = 0; // empty item list (no unverified cosmetics granted)
+    auto it = g_gs.inv_results.find(handle);
+    if (it == g_gs.inv_results.end()) return 0;
+    return it->second.timestamp;
+}
+
+STEAM_EXPORT bool SteamAPI_ISteamInventory_CheckResultSteamID(void*, int32_t handle, uint64_t steamIDExpected) {
+    std::lock_guard<std::mutex> lk(g_gs.mu);
+    auto it = g_gs.inv_results.find(handle);
+    if (it == g_gs.inv_results.end() || it->second.eresult != 1) return false;
+    return it->second.steamid == steamIDExpected;
+}
+
+STEAM_EXPORT bool SteamAPI_ISteamInventory_GetResultItems(
+    void*,
+    int32_t handle,
+    void* pOutItemsArray,
+    uint32_t* pCount) {
+    if (!pCount) return false;
+    std::lock_guard<std::mutex> lk(g_gs.mu);
+    auto it = g_gs.inv_results.find(handle);
+    if (it == g_gs.inv_results.end() || (it->second.eresult != 1 && it->second.eresult != 27)) {
+        *pCount = 0;
+        return false;
+    }
+    uint32_t count = static_cast<uint32_t>(it->second.items.size());
+    if (!pOutItemsArray) {
+        *pCount = count;
+        return true;
+    }
+    if (*pCount < count) {
+        *pCount = count;
+        return false;
+    }
+    if (count > 0) {
+        std::memcpy(pOutItemsArray, it->second.items.data(), count * sizeof(SteamItemDetails_t));
+    }
+    *pCount = count;
     return true;
 }
-STEAM_EXPORT bool SteamAPI_ISteamInventory_GetResultItemProperty(void*, int32_t, uint32_t, const char*, char*, uint32_t* pSize) {
-    if (pSize) *pSize = 0;
-    return false;
+
+STEAM_EXPORT bool SteamAPI_ISteamInventory_GetResultItemProperty(
+    void*,
+    int32_t handle,
+    uint32_t unItemIndex,
+    const char* pchPropertyName,
+    char* pchValueBuffer,
+    uint32_t* punValueBufferSizeOut) {
+    if (!punValueBufferSizeOut) return false;
+    std::lock_guard<std::mutex> lk(g_gs.mu);
+    auto it = g_gs.inv_results.find(handle);
+    if (it == g_gs.inv_results.end() ||
+        (it->second.eresult != 1 && it->second.eresult != 27) ||
+        unItemIndex >= it->second.item_props.size()) {
+        *punValueBufferSizeOut = 0;
+        return false;
+    }
+
+    const auto& props = it->second.item_props[unItemIndex];
+    const auto& detail = it->second.items[unItemIndex];
+    std::string val;
+
+    if (!pchPropertyName || *pchPropertyName == '\0') {
+        // Return comma-separated list of available property names
+        for (size_t i = 0; i < props.key_order.size(); ++i) {
+            if (i > 0) val.push_back(',');
+            val += props.key_order[i];
+        }
+    } else {
+        std::string key_lc = to_lower_ascii(pchPropertyName);
+        auto pit = props.values.find(key_lc);
+        if (pit != props.values.end()) {
+            val = pit->second;
+        } else if (key_lc == "itemid") {
+            val = std::to_string(detail.m_itemId);
+        } else if (key_lc == "itemdefid") {
+            val = std::to_string(detail.m_iDefinition);
+        } else if (key_lc == "quantity") {
+            val = std::to_string(detail.m_unQuantity);
+        } else if (key_lc == "flags") {
+            val = std::to_string(detail.m_unFlags);
+        } else {
+            *punValueBufferSizeOut = 0;
+            return false;
+        }
+    }
+
+    uint32_t needed = static_cast<uint32_t>(val.size() + 1);
+    if (!pchValueBuffer) {
+        *punValueBufferSizeOut = needed;
+        return true;
+    }
+    if (*punValueBufferSizeOut < needed) {
+        *punValueBufferSizeOut = needed;
+        return false;
+    }
+    std::memcpy(pchValueBuffer, val.c_str(), needed);
+    *punValueBufferSizeOut = needed;
+    return true;
 }
+
 STEAM_EXPORT void SteamAPI_ISteamInventory_DestroyResult(void*, int32_t handle) {
     std::lock_guard<std::mutex> lk(g_gs.mu);
-    g_gs.inv_handles.erase(handle);
+    g_gs.inv_results.erase(handle);
 }
 
 STEAM_EXPORT bool SteamAPI_ISteamNetworking_SendP2PPacket(void*, uint64_t, const void*, uint32_t, int32_t, int32_t) { return false; }

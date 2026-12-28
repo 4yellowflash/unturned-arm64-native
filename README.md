@@ -25,6 +25,7 @@ Instead of running an x86_64 emulator (`box64`) or an Android container (`Waydro
    - Persistent GSLT GameServer logon (`EMsg 5559`) + auto-reconnect on Steam CM drops
    - Real Valve-signed Ed25519 Steam Datagram Certificates (`EMsg 5621/5622`)
    - Real Steam client auth ticket validation (`ClientAuthList` / `ClientTicketAuthComplete`)
+   - Full `ISteamInventory` deserialization (`DeserializeResult` / `CheckResultSteamID` / `GetResultItems` / `GetResultItemProperty` with HMAC-SHA1 verification & Valve Binary KeyValues parsing so Steam skins/cosmetics and dynamic properties work!)
    - A2S_INFO / A2S_PLAYER / A2S_RULES UDP query responder
    - Isolated anonymous-CM Steam Workshop downloader with child dependency resolution, atomic `.steam_ugc_meta` caching, accurate `time_updated` client/server timestamp matching, and update monitoring
 
@@ -145,7 +146,6 @@ cd ~/unturned_ds
 ## Known Limitations
 
 - **BattlEye:** `BEServer_x64.so` is x86_64-only, so native ARM64 runs with `BattlEye_Secure false`. (An optional hybrid `box64` fallback launcher `scripts/ServerHelper_ARM64.sh` + `box64-wrapper/` is included if you ever need x86_64 emulation with native `libsteam_api.so`.)
-- **Steam Inventory / Cosmetics:** `ISteamInventory::DeserializeResult` operates in safe 0-item mode so clients join cleanly without econ deserialization errors.
 - **Direct UDP Networking:** Uses direct IP UDP via standalone `GameNetworkingSockets` (no Valve SDR relay), so UDP ports `Port` and `Port+1` (default `27015–27016`) must be open.
 - **Unity version upgrades:** If Unturned upgrades past Unity `2022.3.62f3`, `libunity.so` / `UnityEngine*.dll` and the two 4-byte offsets in `scripts/prepare_unturned_native.py` must be refreshed for the new Unity build.
 
