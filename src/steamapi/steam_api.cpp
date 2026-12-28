@@ -220,6 +220,7 @@ struct GameServerState {
     std::string game_desc = "Unturned";
     std::string server_name = "Unturned Server";
     std::string map_name = "PEI";
+    std::atomic<bool> map_name_set{false};
     std::string game_tags;
     std::string game_data;
     std::string region;
@@ -912,23 +913,6 @@ STEAM_EXPORT bool SteamAPI_ManualDispatch_GetNextCallback(int32_t, CallbackMsg_t
     return true;
 }
 
-STEAM_EXPORT void steam_api_on_create_listen_socket_p2p() {
-    static std::atomic<bool> warned{false};
-    const char* turn_srv = std::getenv("STEAM_TURN_SERVER");
-    if (!turn_srv || !*turn_srv) turn_srv = std::getenv("STEAM_TURN_SERVERS");
-    const char* ice_rng = std::getenv("STEAM_ICE_PORT_RANGE");
-    const char* ice_min = std::getenv("STEAM_ICE_PORT_MIN");
-    if ((!turn_srv || !*turn_srv) && (!ice_rng || !*ice_rng) && (!ice_min || !*ice_min)) {
-        if (!warned.exchange(true)) {
-            std::fprintf(stdout,
-                "\033[1;33m[WARNING] Server Code will not work because no custom TURN relay is configured.\n"
-                "          Set STEAM_TURN_SERVER (and STEAM_TURN_USER / STEAM_TURN_PASS) for zero-port-forwarding Server Codes,\n"
-                "          or set STEAM_ICE_PORT_RANGE=<min>-<max> if using open UDP ports.\033[0m\n");
-            std::fflush(stdout);
-        }
-    }
-}
-
 STEAM_EXPORT bool steam_api_is_conn_ready_for_recv(uint32_t hConn) {
     std::lock_guard<std::mutex> lk(g_gs.gns_ready_mu);
     return g_gs.gns_ready_conns.count(hConn) > 0;
@@ -1009,6 +993,7 @@ STEAM_EXPORT void SteamAPI_ISteamGameServer_SetServerName(void*, const char* s) 
 STEAM_EXPORT void SteamAPI_ISteamGameServer_SetMapName(void*, const char* s) {
     std::lock_guard<std::mutex> lk(g_gs.mu);
     g_gs.map_name = s ? s : "";
+    g_gs.map_name_set.store(true);
 }
 STEAM_EXPORT void SteamAPI_ISteamGameServer_SetPasswordProtected(void*, bool b) {
     std::lock_guard<std::mutex> lk(g_gs.mu);
@@ -1147,7 +1132,26 @@ STEAM_EXPORT bool SteamAPI_ISteamGameServer_BLoggedOn(void*) {
     return g_gs.logged_on.load() && g_gs.cm && g_gs.cm->is_connected() && g_gs.cm->is_logged_in();
 }
 STEAM_EXPORT bool SteamAPI_ISteamGameServer_BSecure(void*) { return g_gs.vac_secure.load(); }
-STEAM_EXPORT uint64_t SteamAPI_ISteamGameServer_GetSteamID(void*) { return g_gs.cm ? g_gs.cm->steamid() : 0; }
+STEAM_EXPORT uint64_t SteamAPI_ISteamGameServer_GetSteamID(void*) {
+    uint64_t sid = g_gs.cm ? g_gs.cm->steamid() : 0;
+    if (sid != 0 && g_gs.map_name_set.load()) {
+        static std::atomic<bool> warned{false};
+        const char* turn_srv = std::getenv("STEAM_TURN_SERVER");
+        if (!turn_srv || !*turn_srv) turn_srv = std::getenv("STEAM_TURN_SERVERS");
+        const char* ice_rng = std::getenv("STEAM_ICE_PORT_RANGE");
+        const char* ice_min = std::getenv("STEAM_ICE_PORT_MIN");
+        if ((!turn_srv || !*turn_srv) && (!ice_rng || !*ice_rng) && (!ice_min || !*ice_min)) {
+            if (!warned.exchange(true)) {
+                std::fprintf(stdout,
+                    "\033[1;33m[WARNING] Server Code will not work because no custom TURN relay is configured.\n"
+                    "          Set STEAM_TURN_SERVER (and STEAM_TURN_USER / STEAM_TURN_PASS) for zero-port-forwarding Server Codes,\n"
+                    "          or set STEAM_ICE_PORT_RANGE=<min>-<max> if using open UDP ports.\033[0m\n");
+                std::fflush(stdout);
+            }
+        }
+    }
+    return sid;
+}
 STEAM_EXPORT bool SteamAPI_ISteamGameServer_WasRestartRequested(void*) { return false; }
 
 STEAM_EXPORT int32_t SteamAPI_ISteamGameServer_BeginAuthSession(
