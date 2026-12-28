@@ -1,0 +1,13 @@
+build/
+third_party/
+*.o
+*.a
+*.so
+*.so.*
+*.bak
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/

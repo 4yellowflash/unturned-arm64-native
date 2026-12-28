@@ -1,0 +1,71 @@
+# Patch for wild1walker/portmaster-unity (tested on commit 1ca7998707acd4c19d72e6593578d90bf51d7c9c)
+# Adds:
+#   1. UA_TICK_HZ tick pacer in UnityMain so headless servers without VSync don't spin at 100% CPU.
+#   2. UA_UNITY_PLATFORM and UA_UNITY_BATCHMODE icall overrides so UnityEngine.Application reports
+#      RuntimePlatform.LinuxServer (43) and isBatchMode=true for dedicated server code paths.
+diff --git a/runtime/jni/unityplayer.c b/runtime/jni/unityplayer.c
+index 62f6e6e..3d23dc4 100644
+--- a/runtime/jni/unityplayer.c
++++ b/runtime/jni/unityplayer.c
+@@ -336,6 +336,10 @@ static void *unity_main(void *arg)
+     t_looper = &L_main;
+     up_log("UnityMain thread running");
+     unsigned long frames = 0;
++    const char *thz = getenv("UA_TICK_HZ");
++    long long tick_ns = (thz && atoi(thz) > 0) ? (1000000000LL / atoi(thz)) : 0;
++    struct timespec next_tick = {0, 0};
++    if (tick_ns > 0) clock_gettime(CLOCK_MONOTONIC, &next_tick);
+     while (!L_main.quit) {
+         up_job *j;
+         while (!L_main.quit && (j = looper_take(&L_main, 0, 0))) looper_run_job(j);
+@@ -351,6 +355,19 @@ static void *unity_main(void *arg)
+                 if (!r.z) up_request_finish("nativeRender returned false");
+             }
+             if (UPC.on_frame) UPC.on_frame(UPC.user);
++            if (tick_ns > 0) {
++                next_tick.tv_nsec += tick_ns;
++                while (next_tick.tv_nsec >= 1000000000LL) { next_tick.tv_sec++; next_tick.tv_nsec -= 1000000000LL; }
++                struct timespec now;
++                clock_gettime(CLOCK_MONOTONIC, &now);
++                long long diff = (next_tick.tv_sec - now.tv_sec) * 1000000000LL + (next_tick.tv_nsec - now.tv_nsec);
++                if (diff > 0) {
++                    struct timespec sl = { diff / 1000000000LL, diff % 1000000000LL };
++                    nanosleep(&sl, NULL);
++                } else if (diff < -tick_ns * 4) {
++                    next_tick = now;
++                }
++            }
+             continue;   /* NEXT_FRAME */
+         }
+         /* nothing to render: sleep until a message arrives (or a GL job is posted) */
+diff --git a/runtime/mono64/il2cpp_mono.c b/runtime/mono64/il2cpp_mono.c
+index 51b78e6..4551181 100644
+--- a/runtime/mono64/il2cpp_mono.c
++++ b/runtime/mono64/il2cpp_mono.c
+@@ -727,9 +727,26 @@ static fnptr ptid_wrap(const char *name, fnptr fn)
+     return (fnptr)ptid_hook;
+ }
+ 
++
++static int g_override_platform = -1;
++static int g_override_batchmode = -1;
++static int icall_get_platform_override(void) { return g_override_platform; }
++static unsigned char icall_get_isBatchMode_override(void) { return (unsigned char)g_override_batchmode; }
++
+ API void il2cpp_add_internal_call(const char *name, fnptr fn)
+ {
+     fn = ptid_wrap(name, fn);                           // UA_PROPERTY_ID
++    if (g_override_platform == -1) {
++        const char *ep = getenv("UA_UNITY_PLATFORM");
++        g_override_platform = (ep && *ep) ? atoi(ep) : -2;
++        const char *eb = getenv("UA_UNITY_BATCHMODE");
++        g_override_batchmode = (eb && *eb) ? atoi(eb) : -2;
++    }
++    if (name && g_override_platform >= 0 && !strcmp(name, "UnityEngine.Application::get_platform")) {
++        fn = (fnptr)icall_get_platform_override;
++    } else if (name && g_override_batchmode >= 0 && !strcmp(name, "UnityEngine.Application::get_isBatchMode")) {
++        fn = (fnptr)icall_get_isBatchMode_override;
++    }
+     pthread_mutex_lock(&g_lock);
+     if (g_nicalls == g_capicalls) {
+         g_capicalls = g_capicalls ? g_capicalls * 2 : 4096;

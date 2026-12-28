@@ -1,0 +1,24 @@
+# Patch for ValveSoftware/GameNetworkingSockets (tested on commit 27706bd740db333167f4c6b7f7bf7723479f8aaa)
+# Allows standalone GameNetworkingSockets to parse and adopt the SteamID/AppID from a real
+# Valve-signed SteamDatagram certificate obtained via Steam CM (EMsg 5621/5622) even when
+# Valve's root CA public key is not bundled in the local standalone library.
+diff --git a/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp b/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
+index 9437078..16653a4 100644
+--- a/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
++++ b/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
+@@ -724,6 +724,7 @@ bool CSteamNetworkingSockets::InternalSetCertificate( const void *pCertificate,
+ 	if ( !pAuthScope )
+ 	{
+ 		SpewWarning( "SetCertificate: We are not currently able to verify our own cert!  %s.  Continuing anyway!", errMsg );
++		msgCert.ParseFromString( msgCertSigned.cert() );
+ 	}
+ 
+ 	// Extract the identity from the cert
+@@ -802,6 +803,7 @@ bool CSteamNetworkingSockets::InternalSetCertificate( const void *pCertificate,
+ 
+ 	// Make sure the cert authorizes us for the App we think we are running
+ 	AppId_t nAppID = m_pSteamNetworkingUtils->GetAppID();
++	if ( nAppID == 0 && msgCert.app_ids_size() > 0 ) { nAppID = msgCert.app_ids( 0 ); m_pSteamNetworkingUtils->SetAppID( nAppID ); }
+ 	if ( !CheckCertAppID( msgCert, pAuthScope, nAppID, tempErrMsg ) )
+ 	{
+ 		V_sprintf_safe( errMsg, "Cert does not authorize us for App %u", nAppID );
