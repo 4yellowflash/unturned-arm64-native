@@ -42,19 +42,20 @@ The entire game server runs as an ordinary native glibc ARM64 Linux process (no 
 
 Unturned Server Codes (`Connect Directly` by 64-bit Server Code) work via Steam CM rendezvous (`EMsg 5434`) + `GameNetworkingSockets` ICE:
 
-- **Default mode (STUN + Direct ICE):**
-  - Open-source `GameNetworkingSockets` does not include Valve's proprietary Steam Datagram Relay (SDR) servers, so connections are negotiated directly via STUN + ICE.
-  - Because most VPS firewalls block random ephemeral UDP ports, `libsteam_api.so` automatically binds ICE sockets inside `game_port+1 .. game_port+2` (default `27016–27017` when `Port 27015`), matching Unturned's standard open UDP ports (`27015–27017`). You can override the range with `STEAM_ICE_PORT_RANGE=27016-27020`.
-  - When those ports are open on a VPS/router, players connect by Server Code directly over UDP ICE with minimal latency (no relay hop).
-- **Zero-port-forwarding mode (Custom TURN Relay):**
-  - If you host behind strict NAT, CGNAT, or a firewall where you **cannot** port-forward UDP ports, you can supply **your own TURN relay** (such as self-hosted [`coturn`](https://github.com/coturn/coturn) or Cloudflare Calls TURN) via environment variables:
+- **Default behavior (no TURN configured):**
+  - Open-source `GameNetworkingSockets` does not include Valve's proprietary Steam Datagram Relay (SDR) servers, so **Server Codes will not work out of the box** without a TURN relay (a yellow `[WARNING]` is printed next to Unturned's `Server Code:` banner to make this clear).
+  - Direct IP connections (`Port` / `Port+1`, e.g. `27015–27016`) and the public server browser work normally without TURN.
+- **Zero-port-forwarding mode (Custom TURN Relay — Recommended for Server Codes):**
+  - Supply **your own TURN relay** (such as self-hosted [`coturn`](https://github.com/coturn/coturn) or Cloudflare Calls TURN) via environment variables:
     ```bash
     STEAM_TURN_SERVER="turn:your-turn.example.com:3478" \
     STEAM_TURN_USER="your_username" \
     STEAM_TURN_PASS="your_password" \
       ./ServerHelper_NativeARM64.sh +InternetServer/MyServer
     ```
-  - When `STEAM_TURN_SERVER` is set, `libsteam_api.so` automatically enables `P2P_Transport_ICE_Enable_Relay` and configures `P2P_TURN_ServerList` / `P2P_TURN_UserList` / `P2P_TURN_PassList` in `GameNetworkingSockets` (comma-separated lists are supported if you specify multiple relays; optional `STEAM_STUN_SERVERS` overrides the default Google/Cloudflare STUN list). Both the server and players then connect outbound through the TURN relay without needing inbound port forwarding.
+  - When `STEAM_TURN_SERVER` is set, `libsteam_api.so` automatically enables `P2P_Transport_ICE_Enable_Relay` and configures `P2P_TURN_ServerList` / `P2P_TURN_UserList` / `P2P_TURN_PassList` in `GameNetworkingSockets` (comma-separated lists are supported; optional `STEAM_STUN_SERVERS` overrides the default Google/Cloudflare STUN list). Both the server and players then connect outbound through the TURN relay without needing inbound port forwarding.
+- **Optional direct-ICE port mode (if you already have open UDP ports and don't want a TURN relay):**
+  - Set `STEAM_ICE_PORT_RANGE=27016-27017` (matching open UDP ports on your VPS/router) to bind ICE sockets to that range instead of ephemeral ports.
 
 ---
 
@@ -195,7 +196,7 @@ STEAM_API_DEBUG=1 ./ServerHelper_NativeARM64.sh +InternetServer/MyServer
 ## Known Limitations
 
 - **BattlEye requires `box64` sidecar:** Because `BEServer_x64.so` is closed-source x86_64-only, enabling `BattlEye_Secure True` requires `UA_BATTLEYE_BRIDGE=1` + `box64` for that tiny sidecar process (~0.1% CPU, ~26–29 MB RAM). Leaving `UA_BATTLEYE_BRIDGE=0` keeps the server 100% emulation-free.
-- **No Valve SDR Relays for Server Codes:** Open-source `GameNetworkingSockets` does not include Valve's proprietary Steam Datagram Relay network. Server Codes work out of the box via direct ICE/STUN when Unturned's UDP ports (`Port` through `Port+2`, default `27015–27017`) are open, or with **zero port forwarding** if you configure your own TURN relay via `STEAM_TURN_SERVER` / `STEAM_TURN_USER` / `STEAM_TURN_PASS`.
+- **No Valve SDR Relays for Server Codes:** Open-source `GameNetworkingSockets` does not include Valve's proprietary Steam Datagram Relay network. Server Codes require configuring your own TURN relay (`STEAM_TURN_SERVER` / `STEAM_TURN_USER` / `STEAM_TURN_PASS`) for zero-port-forwarding connections, or optionally `STEAM_ICE_PORT_RANGE` if using open UDP ports. Without either configured, the server prints a yellow warning next to the Server Code banner.
 - **Unity version upgrades:** If Unturned upgrades past Unity `2022.3.62f3`, `libunity.so` / `UnityEngine*.dll` and the two 4-byte offsets in `scripts/prepare_unturned_native.py` must be refreshed for the new Unity build.
 
 ## Credits & License

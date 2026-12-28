@@ -7,7 +7,7 @@
 # Optional environment variables:
 #   UA_BATTLEYE_BRIDGE=1      Enable optional BattlEye via lightweight box64 sidecar (default: 0)
 #   STEAM_API_DEBUG=1         Enable verbose Steamworks/GNS/P2P/BattlEye debug logs (default: 0)
-#   STEAM_ICE_PORT_RANGE=a-b  Override Server Code ICE UDP port range (default: game_port+1..game_port+2)
+#   STEAM_ICE_PORT_RANGE=a-b  Optional: bind Server Code ICE to open UDP ports instead of TURN
 #   STEAM_TURN_SERVER=...     Optional custom TURN relay (e.g. turn:host:3478) for zero-port-forwarding Server Codes
 #   STEAM_TURN_USER=...       Optional TURN username
 #   STEAM_TURN_PASS=...       Optional TURN password

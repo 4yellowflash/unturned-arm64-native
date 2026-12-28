@@ -679,20 +679,17 @@ STEAM_EXPORT bool SteamInternal_GameServer_Init(
     g_gs.bind_ip = unIP;
     g_gs.game_port = usGamePort ? usGamePort : usPort;
     g_gs.query_port = usQueryPort;
-    if (!std::getenv("STEAM_ICE_PORT_MIN") && g_gs.game_port > 0 && g_gs.game_port < 65533) {
-        int pmin = static_cast<int>(g_gs.game_port) + 1;
-        int pmax = static_cast<int>(g_gs.game_port) + 2;
+    if (!std::getenv("STEAM_ICE_PORT_MIN")) {
         if (const char* rng = std::getenv("STEAM_ICE_PORT_RANGE")) {
             int a = 0, b = 0;
             if (std::sscanf(rng, "%d-%d", &a, &b) == 2 && a > 0 && b >= a && b <= 65535) {
-                pmin = a; pmax = b;
+                char buf1[16], buf2[16];
+                std::snprintf(buf1, sizeof(buf1), "%d", a);
+                std::snprintf(buf2, sizeof(buf2), "%d", b);
+                setenv("STEAM_ICE_PORT_MIN", buf1, 0);
+                setenv("STEAM_ICE_PORT_MAX", buf2, 0);
             }
         }
-        char buf1[16], buf2[16];
-        std::snprintf(buf1, sizeof(buf1), "%d", pmin);
-        std::snprintf(buf2, sizeof(buf2), "%d", pmax);
-        setenv("STEAM_ICE_PORT_MIN", buf1, 0);
-        setenv("STEAM_ICE_PORT_MAX", buf2, 0);
     }
     g_gs.server_mode = eServerMode;
     g_gs.version_string = pchVersionString ? pchVersionString : "";
@@ -913,6 +910,23 @@ STEAM_EXPORT bool SteamAPI_ManualDispatch_GetNextCallback(int32_t, CallbackMsg_t
     pCallbackMsg->m_pubParam = g_gs.current_cb.data.empty() ? nullptr : g_gs.current_cb.data.data();
     pCallbackMsg->m_cubParam = static_cast<int32_t>(g_gs.current_cb.data.size());
     return true;
+}
+
+STEAM_EXPORT void steam_api_on_create_listen_socket_p2p() {
+    static std::atomic<bool> warned{false};
+    const char* turn_srv = std::getenv("STEAM_TURN_SERVER");
+    if (!turn_srv || !*turn_srv) turn_srv = std::getenv("STEAM_TURN_SERVERS");
+    const char* ice_rng = std::getenv("STEAM_ICE_PORT_RANGE");
+    const char* ice_min = std::getenv("STEAM_ICE_PORT_MIN");
+    if ((!turn_srv || !*turn_srv) && (!ice_rng || !*ice_rng) && (!ice_min || !*ice_min)) {
+        if (!warned.exchange(true)) {
+            std::fprintf(stdout,
+                "\033[1;33m[WARNING] Server Code will not work because no custom TURN relay is configured.\n"
+                "          Set STEAM_TURN_SERVER (and STEAM_TURN_USER / STEAM_TURN_PASS) for zero-port-forwarding Server Codes,\n"
+                "          or set STEAM_ICE_PORT_RANGE=<min>-<max> if using open UDP ports.\033[0m\n");
+            std::fflush(stdout);
+        }
+    }
 }
 
 STEAM_EXPORT bool steam_api_is_conn_ready_for_recv(uint32_t hConn) {

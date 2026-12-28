@@ -2,12 +2,13 @@
 # 1. Allows standalone GameNetworkingSockets to parse and adopt the SteamID/AppID from a real
 #    Valve-signed SteamDatagram certificate obtained via Steam CM (EMsg 5621/5622) even when
 #    Valve's root CA public key is not bundled in the standalone library.
-# 2. Allows binding ICE UDP sockets to a configurable port range (STEAM_ICE_PORT_MIN..MAX,
-#    default game_port+1..game_port+2) before falling back to an ephemeral port, so Server Code
-#    P2P ICE connections traverse VPS firewalls where Unturned's standard ports are open.
+# 2. Allows binding ICE UDP sockets to an optional user-configured port range (STEAM_ICE_PORT_MIN..MAX)
+#    before falling back to an ephemeral port.
 # 3. Guards ReceiveMessagesOnPollGroup via weak symbol steam_api_is_conn_ready_for_recv() so
 #    early incoming P2P packets are not popped before ManualDispatch finishes delivering the
 #    Connected status callback to Unturned.
+# 4. Invokes optional weak hook steam_api_on_create_listen_socket_p2p() when the P2P listen
+#    socket is created so libsteam_api.so can warn if no TURN relay is configured.
 diff --git a/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp b/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
 index 9437078..e3b2694 100644
 --- a/src/steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
@@ -85,3 +86,28 @@ index 1d29b31..7d3875e 100644
          if ( pIntf->m_pSocket == nullptr )
          {
              SpewWarning( "ICE: Could not bind to %s, skipping interface.  %s\n", SteamNetworkingIPAddrRender( addr.m_addr ).c_str(), errMsg );
+diff --git a/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_p2p.cpp b/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_p2p.cpp
+index 73ea71b..7444239 100644
+--- a/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_p2p.cpp
++++ b/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_p2p.cpp
+@@ -2374,6 +2374,8 @@ SteamNetworkingMicroseconds CConnectionTransportP2PBase::CalcTotalTimeSelected(
+ //
+ /////////////////////////////////////////////////////////////////////////////
+ 
++extern "C" void steam_api_on_create_listen_socket_p2p() __attribute__((weak));
++
+ HSteamListenSocket CSteamNetworkingSockets::CreateListenSocketP2P( int nLocalVirtualPort, int nOptions, const SteamNetworkingConfigValue_t *pOptions )
+ {
+ 	// Despite the API argument being an int, we'd like to reserve most of the address space.
+@@ -2387,7 +2389,11 @@ HSteamListenSocket CSteamNetworkingSockets::CreateListenSocketP2P( int nLocalVir
+ 
+ 	CSteamNetworkListenSocketP2P *pSock = InternalCreateListenSocketP2P( nLocalVirtualPort, nOptions, pOptions );
+ 	if ( pSock )
++	{
++		if ( steam_api_on_create_listen_socket_p2p )
++			steam_api_on_create_listen_socket_p2p();
+ 		return pSock->m_hListenSocketSelf;
++	}
+ 	return k_HSteamListenSocket_Invalid;
+ }
+ 
