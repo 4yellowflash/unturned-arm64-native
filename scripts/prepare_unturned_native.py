@@ -10,6 +10,7 @@ SRC = os.path.expanduser(os.environ.get("UNTURNED_DS_DIR", "~/unturned_ds"))
 SRC_DATA = os.path.join(SRC, "Unturned_Headless_Data")
 DST = os.path.expanduser(os.environ.get("UNTURNED_NATIVE_DIR", "~/unturned_native"))
 PLAYER = os.path.expanduser(os.environ.get("UNITY_ANDROID_PLAYER_DIR", "~/unity_arm_research/unity_2022_3_62f3/player"))
+PREBUILT = os.path.expanduser(os.environ.get("PREBUILT_DIR", ""))
 PU = os.path.expanduser(os.environ.get("PORTMASTER_UNITY_DIR", "~/unity_arm_research/portmaster-unity"))
 MONO_OUT = os.path.expanduser(os.environ.get("MONO64_OUT_DIR", "~/unity_arm_research/mono64/out/unity-2022.3-mbe"))
 STEAM_SO = os.path.expanduser(os.environ.get("STEAM_API_SO", "~/unturned-arm64-native/build/libsteam_api.so"))
@@ -111,17 +112,44 @@ patch_libunity(
     os.path.join(PLAYER, "Variations/il2cpp/Release/Libs/arm64-v8a/libunity.so"),
     os.path.join(lib_dir, "libunity.so"),
 )
-copies = [
-    (os.path.join(PLAYER, "Variations/il2cpp/Release/Libs/arm64-v8a/libmain.so"), "libmain.so"),
-    (os.path.join(PU, "runtime/mono64/out/arm64/libil2cpp_mono.so"), "libil2cpp.so"),
-    (STEAM_SO, "libsteam_api.so"),
-    (os.path.join(MONO_OUT, "libmonobdwgc-2.0.so"), "libmonobdwgc-2.0.so"),
-    (os.path.join(MONO_OUT, "libmono-native.so"), "libmono-native.so"),
-    (os.path.join(MONO_OUT, "libMonoPosixHelper.so"), "libMonoPosixHelper.so"),
-]
+if PREBUILT:
+    copies = [
+        (os.path.join(PLAYER, "Variations/il2cpp/Release/Libs/arm64-v8a/libmain.so"), "libmain.so"),
+        (os.path.join(PREBUILT, "lib/libil2cpp.so"), "libil2cpp.so"),
+        (os.path.join(PREBUILT, "lib/libsteam_api.so"), "libsteam_api.so"),
+        (os.path.join(PREBUILT, "lib/libmonobdwgc-2.0.so"), "libmonobdwgc-2.0.so"),
+        (os.path.join(PREBUILT, "lib/libmono-native.so"), "libmono-native.so"),
+        (os.path.join(PREBUILT, "lib/libMonoPosixHelper.so"), "libMonoPosixHelper.so"),
+    ]
+    if os.path.exists(os.path.join(PREBUILT, "lib/libdl.so.2.so")):
+        copies.append((os.path.join(PREBUILT, "lib/libdl.so.2.so"), "libdl.so.2.so"))
+else:
+    copies = [
+        (os.path.join(PLAYER, "Variations/il2cpp/Release/Libs/arm64-v8a/libmain.so"), "libmain.so"),
+        (os.path.join(PU, "runtime/mono64/out/arm64/libil2cpp_mono.so"), "libil2cpp.so"),
+        (STEAM_SO, "libsteam_api.so"),
+        (os.path.join(MONO_OUT, "libmonobdwgc-2.0.so"), "libmonobdwgc-2.0.so"),
+        (os.path.join(MONO_OUT, "libmono-native.so"), "libmono-native.so"),
+        (os.path.join(MONO_OUT, "libMonoPosixHelper.so"), "libMonoPosixHelper.so"),
+    ]
 for src_f, dst_name in copies:
     shutil.copy2(src_f, os.path.join(lib_dir, dst_name))
     print(f"  lib/{dst_name} OK")
+if os.path.exists(os.path.join(lib_dir, "libdl.so.2.so")):
+    sym = os.path.join(lib_dir, "liblibdl.so.2.so")
+    if os.path.islink(sym) or os.path.exists(sym):
+        os.unlink(sym)
+    os.symlink("libdl.so.2.so", sym)
+if PREBUILT:
+    bin_dir = os.path.join(DST, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    for bname in ("ua_host", "beserver_sidecar_x64"):
+        src_b = os.path.join(PREBUILT, "bin", bname)
+        if os.path.exists(src_b):
+            dst_b = os.path.join(bin_dir, bname)
+            shutil.copy2(src_b, dst_b)
+            os.chmod(dst_b, 0o755)
+            print(f"  bin/{bname} OK")
 
 # 3. Build Managed/ (Unturned game DLLs + Unity 2022.3.62f3 Android engine modules)
 managed_dst = os.path.join(DST, "Managed")

@@ -59,7 +59,29 @@ Unturned Server Codes (`Connect Directly` by 64-bit Server Code) work via Steam 
 
 ---
 
-## Setup Guide (Ubuntu 24.04 ARM64)
+## Quick Install (~3–5 Minutes, Ubuntu 24.04 ARM64)
+
+The fastest way to deploy on a fresh Ubuntu 24.04 `aarch64` machine is [install.sh](install.sh). It downloads the prebuilt **open-source** ARM64 binaries (`steamcmd`, `ua_host`, `libsteam_api.so`, `libil2cpp.so`, Mono `.so`s, and `battleye-bridge`) from [GitHub Releases](https://github.com/4yellowflash/unturned-arm64-native/releases), verifies SHA256 checksums, pulls Unity's official `2022.3.62f3` AndroidPlayer files directly from Unity's CDN, downloads Unturned Dedicated Server (`AppID 1110390`), and wires up `~/unturned/start.sh` and `~/unturned/update.sh`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/4yellowflash/unturned-arm64-native/main/install.sh | bash
+```
+
+Optional flags:
+```bash
+# Custom install directory or enable optional BattlEye sidecar by default (requires box64 installed):
+bash install.sh --dir ~/unturned --with-battleye
+```
+
+After installation:
+```bash
+~/unturned/start.sh +InternetServer/MyServer   # Start server (Ctrl+C or 'shutdown' to stop)
+~/unturned/update.sh                           # Update Unturned when a new game patch drops
+```
+
+---
+
+## Manual Build From Source (Ubuntu 24.04 ARM64)
 
 ### 1. Install Dependencies
 
